@@ -52,10 +52,13 @@ which gives us:
 from __future__ import annotations
 
 import abc
+import collections.abc
 import dataclasses
 import functools
 import json
+import re
 import sys
+import types
 import typing
 import warnings
 from typing import Any, Optional, Type, TypeVar, overload, TYPE_CHECKING
@@ -517,23 +520,318 @@ class SerializableDataclass(abc.ABC):
         return self.__class__.load(json.loads(json.dumps(self.serialize())))
 
 
+_IDENTIFIER_RE: typing.Pattern[str] = re.compile(r"\b[A-Za-z_]\w*\b")
+
+
+def _get_cls_own_annotations(cls: type) -> dict[str, Any]:
+    """Get annotations defined directly on `cls` (not inherited), across Python 3.8+."""
+    if sys.version_info >= (3, 14):
+        import annotationlib
+
+        return annotationlib.get_annotations(
+            cls, format=annotationlib.Format.FORWARDREF
+        )
+    return cls.__dict__.get("__annotations__", {})
+
+
+def _capture_defining_localns(
+    cls: type, own_annotations: dict[str, Any]
+) -> dict[str, Any]:
+    """Capture local-scope symbols referenced by string annotations at decoration time.
+
+    Under PEP 563 (`from __future__ import annotations`), annotations are strings and
+    `typing.get_type_hints(cls)` only sees module globals. Capturing only symbols whose
+    names appear in `own_annotations` lets local-scope classes resolve their type hints
+    without retaining unrelated local variables or stack frames.
+    """
+    localns: dict[str, Any] = {cls.__name__: cls}
+
+    referenced_names: set[str] = set()
+    for ann in own_annotations.values():
+        ann_str: Optional[str] = None
+        if isinstance(ann, str):
+            ann_str = ann
+        elif isinstance(ann, typing.ForwardRef):
+            ann_str = ann.__forward_arg__
+        if ann_str is not None:
+            referenced_names.update(_IDENTIFIER_RE.findall(ann_str))
+
+    if not referenced_names:
+        return localns
+
+    mod = sys.modules.get(cls.__module__)
+    mod_dict = mod.__dict__ if mod is not None else None
+
+    frame: Optional[types.FrameType] = None
+    try:
+        frame = sys._getframe(1)
+        # Skip frames inside this module (wrap / serializable_dataclass)
+        while frame is not None and frame.f_code.co_filename == __file__:
+            frame = frame.f_back
+        defining_filename: Optional[str] = (
+            frame.f_code.co_filename if frame is not None else None
+        )
+        # Walk enclosing non-module frames in the defining file (nested funcs / class bodies / exec)
+        while (
+            frame is not None
+            and frame.f_code.co_filename == defining_filename
+            and (frame.f_locals is not frame.f_globals or frame.f_globals is not mod_dict)
+        ):
+            f_locals = frame.f_locals
+            for name in referenced_names:
+                if name not in localns and name in f_locals:
+                    localns[name] = f_locals[name]
+            frame = frame.f_back
+    except (AttributeError, ValueError):
+        pass
+    finally:
+        del frame
+
+    return localns
+
+
+def _collect_cls_localns(cls: type) -> dict[str, Any]:
+    """Collect captured local namespaces across `cls`'s MRO."""
+    localns: dict[str, Any] = {}
+    for base in reversed(cls.__mro__):
+        base_localns = getattr(base, "_sdc_localns", None)
+        if isinstance(base_localns, dict):
+            localns.update(base_localns)
+        localns[base.__name__] = base
+    return localns
+
+
+def _is_kw_only_annotation(
+    field_type: Any, cls: type, localns: dict[str, Any]
+) -> bool:
+    """Check whether `field_type` is the `dataclasses.KW_ONLY` sentinel (including PEP 563 strings)."""
+    kw_only_sentinel = getattr(dataclasses, "KW_ONLY", None)
+    if kw_only_sentinel is None:
+        return False
+    if field_type is kw_only_sentinel:
+        return True
+    if isinstance(field_type, str):
+        stripped = field_type.strip()
+        if stripped == "KW_ONLY" or stripped.endswith(".KW_ONLY"):
+            mod = sys.modules.get(cls.__module__)
+            ns: dict[str, Any] = mod.__dict__ if mod is not None else {}
+            try:
+                resolved = eval(stripped, ns, localns)
+            except Exception:
+                return False
+            return resolved is kw_only_sentinel
+    return False
+
+
+def _resolve_cls_type_hints_per_field(
+    cls: type, localns: dict[str, Any]
+) -> dict[str, Any]:
+    """Best-effort per-field annotation evaluation when `typing.get_type_hints` fails on some fields."""
+    resolved: dict[str, Any] = {}
+    for base in reversed(cls.__mro__):
+        base_mod = sys.modules.get(base.__module__)
+        base_globals: dict[str, Any] = (
+            base_mod.__dict__ if base_mod is not None else {}
+        )
+        for field_name, ann in _get_cls_own_annotations(base).items():
+            val: Any
+            if isinstance(ann, str):
+                try:
+                    val = eval(ann, base_globals, localns)
+                except (NameError, TypeError, AttributeError, SyntaxError):
+                    continue
+            elif isinstance(ann, typing.ForwardRef):
+                try:
+                    val = eval(ann.__forward_arg__, base_globals, localns)
+                except (NameError, TypeError, AttributeError, SyntaxError):
+                    continue
+            else:
+                val = ann
+            if val is None:
+                val = type(None)
+            resolved[field_name] = val
+    return resolved
+
+
+def _serialize_nested(value: Any) -> Any:
+    """Recursively serialize nested `SerializableDataclass` or `.serialize()` objects inside containers."""
+    if isinstance(value, SerializableDataclass):
+        return value.serialize()
+    if (
+        not isinstance(value, type)
+        and hasattr(value, "serialize")
+        and callable(value.serialize)
+    ):
+        return value.serialize()
+    if isinstance(value, list):
+        return [_serialize_nested(item) for item in value]
+    if type(value) is tuple:
+        return tuple(_serialize_nested(item) for item in value)
+    if isinstance(value, dict):
+        return {k: _serialize_nested(v) for k, v in value.items()}
+    return value
+
+
+def _load_value_for_type_hint(value: Any, type_hint: Any) -> Any:
+    """Recursively deserialize `value` according to its resolved `type_hint`."""
+    if type_hint is None or type_hint is Any:
+        return value
+
+    # Direct loadable class (e.g. SerializableDataclass subclass or custom class with `.load`)
+    if hasattr(type_hint, "load") and callable(type_hint.load):
+        if isinstance(type_hint, type) and isinstance(value, type_hint):
+            return value
+        if isinstance(value, dict):
+            return type_hint.load(value)
+        raise FieldLoadingError(
+            f"Cannot load value into {type_hint}, expected {type(value) = } to be a dict\n{value = }"
+        )
+
+    origin: Any = typing.get_origin(type_hint)
+    args: tuple[Any, ...] = typing.get_args(type_hint)
+
+    # Handle Optional[T], Union[T1, T2, ...], and T1 | T2 (PEP 604)
+    union_type = getattr(types, "UnionType", None)
+    if (origin is typing.Union) or (
+        union_type is not None and origin is union_type
+    ):
+        if value is None and type(None) in args:
+            return None
+
+        non_none_args = [arg for arg in args if arg is not type(None)]
+        if len(non_none_args) == 1:
+            return _load_value_for_type_hint(value, non_none_args[0])
+
+        # Multiple union members: prefer format-key match for SerializableDataclass dicts
+        if isinstance(value, dict):
+            fmt = value.get(_FORMAT_KEY) or value.get("__write_format__")
+            if isinstance(fmt, str):
+                for arg in non_none_args:
+                    if (
+                        isinstance(arg, type)
+                        and fmt == f"{arg.__name__}(SerializableDataclass)"
+                    ):
+                        return _load_value_for_type_hint(value, arg)
+                for arg in non_none_args:
+                    if isinstance(arg, type) and fmt.startswith(
+                        f"{arg.__name__}(SerializableDataclass)"
+                    ):
+                        return _load_value_for_type_hint(value, arg)
+
+        # Keep already-instantiated non-container values (e.g. int, str, pre-loaded dataclass)
+        for arg in non_none_args:
+            if (
+                isinstance(arg, type)
+                and arg not in (dict, list, tuple)
+                and isinstance(value, arg)
+            ):
+                if arg is int and isinstance(value, bool) and bool in non_none_args:
+                    continue
+                return value
+
+        # Try structurally compatible union members
+        for arg in non_none_args:
+            arg_origin = typing.get_origin(arg)
+            if isinstance(value, dict):
+                is_candidate = (
+                    (hasattr(arg, "load") and callable(arg.load))
+                    or arg is dict
+                    or arg_origin in (dict, typing.Mapping, collections.abc.Mapping)
+                )
+            elif isinstance(value, (list, tuple)):
+                is_candidate = arg in (list, tuple) or arg_origin in (
+                    list,
+                    tuple,
+                    typing.Sequence,
+                    collections.abc.Sequence,
+                )
+            else:
+                is_candidate = False
+
+            if not is_candidate:
+                continue
+            try:
+                loaded = _load_value_for_type_hint(value, arg)
+            except (
+                FieldLoadingError,
+                FieldTypeMismatchError,
+                TypeError,
+                ValueError,
+                KeyError,
+            ):
+                continue
+            try:
+                if validate_type(loaded, arg):
+                    return loaded
+            except Exception:
+                return loaded
+
+        return value
+
+    # Handle list[T] / typing.List[T] / Sequence[T]
+    if origin in (list, typing.Sequence, collections.abc.Sequence):
+        if isinstance(value, list) and len(args) == 1:
+            return [_load_value_for_type_hint(item, args[0]) for item in value]
+        return value
+
+    # Handle dict[K, V] / typing.Dict[K, V] / Mapping[K, V]
+    if origin in (dict, typing.Mapping, collections.abc.Mapping):
+        if isinstance(value, dict) and len(args) == 2:
+            key_type, val_type = args
+            return {
+                _load_value_for_type_hint(k, key_type): _load_value_for_type_hint(
+                    v, val_type
+                )
+                for k, v in value.items()
+            }
+        return value
+
+    # Handle tuple[T, ...] and tuple[T1, T2, ...]
+    if origin is tuple:
+        if isinstance(value, (list, tuple)):
+            if len(args) == 0:
+                return tuple(value)
+            if len(args) == 2 and args[1] is Ellipsis:
+                return tuple(
+                    _load_value_for_type_hint(item, args[0]) for item in value
+                )
+            if len(args) == len(value):
+                return tuple(
+                    _load_value_for_type_hint(item, arg)
+                    for item, arg in zip(value, args)
+                )
+            return tuple(value)
+        return value
+
+    return value
+
+
 # cache this so we don't have to keep getting it
 # TODO: are the types hashable? does this even make sense?
 @functools.lru_cache(typed=True)
 def get_cls_type_hints_cached(cls: Type[T_SerializeableDataclass]) -> dict[str, Any]:
     "cached typing.get_type_hints for a class"
-    return typing.get_type_hints(cls)
+    localns: dict[str, Any] = _collect_cls_localns(cls)
+    return typing.get_type_hints(cls, localns=localns)
 
 
 def get_cls_type_hints(cls: Type[T_SerializeableDataclass]) -> dict[str, Any]:
     "helper function to get type hints for a class"
     cls_type_hints: dict[str, Any]
+    localns: dict[str, Any]
     try:
-        cls_type_hints = get_cls_type_hints_cached(cls)  # type: ignore
-        if len(cls_type_hints) == 0:
-            cls_type_hints = typing.get_type_hints(cls)
+        try:
+            cls_type_hints = get_cls_type_hints_cached(cls)  # type: ignore
+            if len(cls_type_hints) == 0:
+                localns = _collect_cls_localns(cls)
+                cls_type_hints = typing.get_type_hints(cls, localns=localns)
+        except (TypeError, NameError):
+            localns = _collect_cls_localns(cls)
+            cls_type_hints = _resolve_cls_type_hints_per_field(cls, localns)
+            if len(cls_type_hints) == 0 and len(dataclasses.fields(cls)) > 0:  # type: ignore[arg-type]
+                raise
 
-        if len(cls_type_hints) == 0:
+        if len(cls_type_hints) == 0 and len(dataclasses.fields(cls)) > 0:  # type: ignore[arg-type]
             raise ValueError(f"empty type hints for {cls.__name__ = }")
     except (TypeError, NameError, ValueError) as e:
         raise TypeError(
@@ -696,16 +994,26 @@ def serializable_dataclass(
         _properties_to_serialize = properties_to_serialize
 
     def wrap(cls: Type[T_SerializeableDataclass]) -> Type[T_SerializeableDataclass]:
-        # Modify the __annotations__ dictionary to replace regular fields with SerializableField
-        for field_name, field_type in cls.__annotations__.items():
-            field_value = getattr(cls, field_name, None)
+        own_annotations: dict[str, Any] = _get_cls_own_annotations(cls)
+        captured_localns: dict[str, Any] = _capture_defining_localns(
+            cls, own_annotations
+        )
+        setattr(cls, "_sdc_localns", captured_localns)
+
+        # Replace regular annotated fields with SerializableField while preserving plain defaults
+        for field_name, field_type in own_annotations.items():
+            if _is_kw_only_annotation(field_type, cls, captured_localns):
+                continue
+            field_value = getattr(cls, field_name, dataclasses.MISSING)
+            if isinstance(field_value, types.MemberDescriptorType):
+                field_value = dataclasses.MISSING
             if not isinstance(field_value, SerializableField):
                 if isinstance(field_value, dataclasses.Field):
                     # Convert the field to a SerializableField while preserving properties
                     field_value = SerializableField.from_Field(field_value)
                 else:
-                    # Create a new SerializableField
-                    field_value = serializable_field()
+                    # Create a new SerializableField preserving any plain default value
+                    field_value = serializable_field(default=field_value)
                 setattr(cls, field_name, field_value)
 
         # special check, kw_only is not supported in python <3.9 and `dataclasses.MISSING` is truthy
@@ -761,12 +1069,19 @@ def serializable_dataclass(
                         if isinstance(value, SerializableDataclass):
                             value = value.serialize()
                         # if the value has a serialization function, use that
-                        if hasattr(value, "serialize") and callable(value.serialize):  # pyright: ignore[reportAttributeAccessIssue]
+                        elif (
+                            not isinstance(value, type)
+                            and hasattr(value, "serialize")
+                            and callable(value.serialize)  # pyright: ignore[reportAttributeAccessIssue]
+                        ):
                             value = value.serialize()  # pyright: ignore[reportAttributeAccessIssue]
                         # if the field has a serialization function, use that
                         # it would be nice to be able to override a class's `.serialize()`, but that could lead to some inconsistencies!
                         elif field.serialization_fn:
                             value = field.serialization_fn(value)
+                        else:
+                            # recursively serialize nested SerializableDataclass / `.serialize()` items in containers
+                            value = _serialize_nested(value)
 
                         # store the value in the result
                         result[field.name] = value
@@ -843,21 +1158,9 @@ def serializable_dataclass(
                     elif field.loading_fn:
                         # if it has a loading function, use that
                         value = field.loading_fn(data)
-                    elif (
-                        field_type_hint is not None
-                        and hasattr(field_type_hint, "load")
-                        and callable(field_type_hint.load)
-                    ):
-                        # if no loading function but has a type hint with a load method, use that
-                        if isinstance(value, dict):
-                            value = field_type_hint.load(value)
-                        else:
-                            raise FieldLoadingError(
-                                f"Cannot load value into {field_type_hint}, expected {type(value) = } to be a dict\n{value = }"
-                            )
                     else:
-                        # assume no loading needs to happen, keep `value` as-is
-                        pass
+                        # recursively load direct or container-nested loadable types from type hints
+                        value = _load_value_for_type_hint(value, field_type_hint)
 
                     # store the value in the constructor kwargs
                     ctor_kwargs[field.name] = value
@@ -880,7 +1183,7 @@ def serializable_dataclass(
                         f"Type mismatch in fields of {cls.__name__}:\n"
                         + "\n".join(
                             [
-                                f"{k}:\texpected {cls_type_hints[k] = }, but got value {getattr(output, k) = }, {type(getattr(output, k)) = }"
+                                f"{k}:\texpected {cls_type_hints.get(k) = }, but got value {getattr(output, k) = }, {type(getattr(output, k)) = }"
                                 for k, v in fields_valid.items()
                                 if not v
                             ]
